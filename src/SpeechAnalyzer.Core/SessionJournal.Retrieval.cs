@@ -47,13 +47,15 @@ public sealed partial class SessionJournal
             var previous = ReadRetrieval(workflow.OperationId);
             if (previous is not null)
             {
-                if (workflow.Version != previous.Version || workflow.Steps.Count < previous.Steps.Count || workflow.Batches.Count < previous.Batches.Count)
+                if (workflow.Version != previous.Version || workflow.AnswerCheckpoint != previous.AnswerCheckpoint ||
+                    workflow.AllowThreadDecision != previous.AllowThreadDecision ||
+                    workflow.Steps.Count < previous.Steps.Count || workflow.Batches.Count < previous.Batches.Count)
                     throw new InvalidDataException("Нельзя удалить промежуточный шаг или выданные оригиналы.");
                 for (int i = 0; i < previous.Steps.Count; i++)
                 {
                     var old = previous.Steps[i]; var next = workflow.Steps[i];
                     if (old.Id != next.Id || old.Prompt != next.Prompt || (int)next.Phase < (int)old.Phase
-                        || old.Response is not null && old.Response != next.Response
+                        || old.Response is not null && (old.Response != next.Response || old.CompletionRoute != next.CompletionRoute)
                         || old.RemoteTurnId is not null && old.RemoteTurnId != next.RemoteTurnId)
                         throw new InvalidDataException("Нельзя заменить уже сохранённый модельный шаг.");
                 }

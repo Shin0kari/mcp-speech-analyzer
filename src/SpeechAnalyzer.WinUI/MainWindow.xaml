@@ -61,6 +61,11 @@
      <TextBlock x:Name="CountdownText" Text="Таймер не запущен" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
      <Button x:Name="AnswerButton" Content="Ответить" Click="Answer_Click" HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}"/>
      <Button x:Name="RetryButton" Content="Повторить после сбоя" Click="Retry_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
+     <Button x:Name="ReconcileAnswerButton" Content="Проверить результат ответа" Click="ReconcileAnswer_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
+     <TextBlock x:Name="UnrecoverableAnswerText" Visibility="Collapsed" TextWrapping="Wrap"/>
+     <Button x:Name="LeaveAnswerButton" Content="Оставить без ответа и продолжить очередь" Click="LeaveAnswer_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
+     <Button x:Name="StopWaitingAnswerButton" Content="Прервать и пропустить текущий ответ" Click="StopWaitingAnswer_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
+     <Button x:Name="RetryUnansweredButton" Content="Задать исходный вопрос заново" Click="RetryUnanswered_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
      <Button x:Name="AbandonFailedButton" Content="Отменить неудачный запрос" Click="AbandonFailed_Click" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
      <TextBlock x:Name="FailedRequestHelp" Text="Повтор может использовать сохранённый ответ. Отмена сохраняет расшифровку и историю запроса; затем можно нажать «Ответить» с уточнённой инструкцией. Новый запрос включит речь до нового клика." Visibility="Collapsed" TextWrapping="Wrap" FontSize="11"/>
       </StackPanel>
@@ -112,9 +117,10 @@
            Message="Демонстрационные реплики появляются раз в 6 секунд. Ответы анализа пока создаёт имитатор. Контекст на отдельной вкладке можно передать реальному Codex."/>
           <ItemsControl ItemsSource="{Binding Chat}"><ItemsControl.ItemTemplate><DataTemplate>
            <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="8" Padding="16" Margin="0,0,0,12">
+            <Grid><Border Background="{Binding PreparationBrush}" CornerRadius="8" Margin="-16" Visibility="{Binding PreparationVisibility}"/>
             <StackPanel Spacing="8"><TextBlock Text="{Binding Header}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
              <TextBlock Text="{Binding Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
-            </StackPanel>
+            </StackPanel></Grid>
            </Border>
           </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
          </StackPanel>
@@ -147,7 +153,8 @@
        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="BindingContextPanel" Spacing="12" Padding="8,14,12,0">
         <TextBox x:Name="ContextInput" Header="Начальный контекст и инструкции" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="90" TextChanged="Context_Changed"/>
         <StackPanel Orientation="Horizontal" Spacing="8"><Button Content="Прикрепить файлы" Click="AttachFiles_Click"/>
-         <Button Content="Выбрать проект" Click="AttachProject_Click"/><Button Content="Очистить" Click="ClearContext_Click"/></StackPanel>
+         <Button Content="Выбрать проект" Click="AttachProject_Click"/><Button Content="Очистить" Click="ClearContext_Click"/><Button x:Name="ContextCancelButton" Content="Отменить" IsEnabled="False" Click="ContextCancel_Click"/></StackPanel>
+        <TextBlock x:Name="SelectedSourcesText" Visibility="Collapsed" TextWrapping="Wrap"/>
         <TextBlock x:Name="AttachmentsText" Text="Вложения не выбраны" TextWrapping="Wrap" FontSize="12"/>
         <TextBlock Text="Текстовые файлы и исходники: до 1 МиБ на файл, 200 файлов и 8 МиБ суммарно. При выборе проекта AGENTS.md включается первым; служебные папки, .env и файлы секретов исключаются. Весь состав виден ниже." TextWrapping="Wrap" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         <ListView ItemsSource="{Binding ContextFiles}" SelectionMode="None" MaxHeight="170"><ListView.ItemTemplate><DataTemplate>
@@ -178,10 +185,12 @@
       </TabViewItem>
      </TabView>
      <StackPanel x:Name="InputFooter" Grid.Row="1" Spacing="8">
+      <StackPanel x:Name="PreparationCancelButtons" Spacing="4"/>
       <InfoBar x:Name="Notice" IsOpen="False" IsClosable="True" Severity="Warning"/>
-      <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
        <TextBox x:Name="UserInput" PlaceholderText="Свой вопрос или инструкция для анализа" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="42" MaxHeight="90"/>
-       <Button Grid.Column="1" Content="Отправить" Click="Send_Click" VerticalAlignment="Stretch"/>
+       <Button x:Name="RecordingAttachmentButton" Grid.Column="1" Click="RecordingAttachment_Click" IsEnabled="False" AutomationProperties.Name="Прикрепить файл" ToolTipService.ToolTip="Прикрепить файл во время записи"><FontIcon Glyph="&#xE723;"/></Button>
+       <Button x:Name="SendButton" Grid.Column="2" Content="Отправить" Click="Send_Click" VerticalAlignment="Stretch"/>
       </Grid>
      </StackPanel>
     </Grid>

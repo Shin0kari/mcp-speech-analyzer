@@ -18,11 +18,12 @@ public static class FunctionalRunTrace
     }
 
     public static void Write(string name, Guid? operationId = null, long? boundaryMs = null, int? pending = null,
-        TranscriptionMetrics? transcriptionMetrics = null)
+        TranscriptionMetrics? transcriptionMetrics = null, string? completionRoute = null,
+        string? proposedOutcome = null, string? fieldRule = null, string? validationPhase = null)
     {
-        SessionEventLog.Current?.Write(name, new { operationId, boundaryMs, pending, transcriptionMetrics });
+        SessionEventLog.Current?.Write(name, new { operationId, boundaryMs, pending, transcriptionMetrics, completionRoute, proposedOutcome, fieldRule, validationPhase });
         if (string.IsNullOrWhiteSpace(Path)) return;
-        DiagnosticMetadataWriter.Write(Path, new { name, operationId, boundaryMs, pending, transcriptionMetrics,
+        DiagnosticMetadataWriter.Write(Path, new { name, operationId, boundaryMs, pending, transcriptionMetrics, completionRoute, proposedOutcome, fieldRule, validationPhase,
             elapsedMs = Stopwatch.GetElapsedTime(Origin).TotalMilliseconds, processId = Environment.ProcessId });
     }
 }

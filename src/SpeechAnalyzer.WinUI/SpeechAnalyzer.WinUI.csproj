@@ -21,6 +21,10 @@
   <ProjectReference Include="../SpeechAnalyzer.Audio.Windows/SpeechAnalyzer.Audio.Windows.csproj" />
   <ProjectReference Include="../../tools/SttWorker/SttWorker.csproj" ReferenceOutputAssembly="false" />
  </ItemGroup>
+ <ItemGroup Condition="'$(CudaAssetsDirectory)' != ''">
+  <Content Include="$(CudaAssetsDirectory)/cuda-bin/*.dll" Link="cuda-bin/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  <Content Include="$(CudaAssetsDirectory)/stt-worker/runtimes/cuda/win-x64/*.dll" Link="stt-worker/runtimes/cuda/win-x64/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+ </ItemGroup>
  <Target Name="CollectSttWorkerFiles">
   <PropertyGroup>
    <SttWorkerOutputDirectory Condition="'$(SttWorkerOutputDirectory)' == '' and '$(UseArtifactsOutput)' == 'true'">$(ArtifactsPath)/$(ArtifactsBinOutputName)/SttWorker/$(Configuration.ToLowerInvariant())</SttWorkerOutputDirectory>

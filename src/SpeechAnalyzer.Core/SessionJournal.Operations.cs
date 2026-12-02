@@ -24,7 +24,7 @@ public sealed partial class SessionJournal
                 && operationEntryHashes[change.OperationId] == OperationVersionHash.Of(line)) return;
             if (change.PreviousHash != operationHashes[change.OperationId])
                 throw new IOException("Нарушена цепочка изменений модельной операции.");
-            if (!Enum.IsDefined(change.Phase) || previous.Phase != change.Phase && !Allowed(previous.Phase, change.Phase))
+            if (!Enum.IsDefined(change.Phase) || previous.Phase != change.Phase && !Allowed(previous, change.Phase))
                 throw new IOException("Неверная фаза изменения модельной операции.");
             operation = previous with { Phase = change.Phase, UpdatedAt = change.UpdatedAt,
                 RemoteOperationId = change.RemoteOperationId ?? previous.RemoteOperationId,
@@ -40,6 +40,7 @@ public sealed partial class SessionJournal
         if (operations.TryGetValue(operation.OperationId, out var old) && operation.UpdatedAt < old.UpdatedAt)
             throw new IOException("Хронология журнала модельных операций нарушена.");
         operations[operation.OperationId] = operation;
+        RememberTerminalProposal(operation);
         operationHashes[operation.OperationId] = OperationVersionHash.Of(JsonSerializer.Serialize(operation));
         operationEntryHashes[operation.OperationId] = OperationVersionHash.Of(line);
     }

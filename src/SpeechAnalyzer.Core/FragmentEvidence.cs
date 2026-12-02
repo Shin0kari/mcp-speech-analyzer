@@ -33,15 +33,16 @@ internal sealed class FragmentEvidence(IReadOnlyDictionary<Guid, TranscriptSegme
             ? Partition(segment.Text).Select(range => segment.Text[range]).ToArray()
             : segment.Text;
 
-    internal static JsonNode PromptBatches(IReadOnlyList<OriginalRetrievalBatch> batches, long cutoff, bool namedChannels = false)
+    internal static JsonNode PromptBatches(IReadOnlyList<OriginalRetrievalBatch> batches, long cutoff, bool namedChannels = false, bool readable = false)
     {
-        var payload = JsonSerializer.SerializeToNode(batches)!.AsArray();
+        var options = readable ? ModelPromptJson.Readable : null;
+        var payload = JsonSerializer.SerializeToNode(batches, options)!.AsArray();
         for (int i = 0; i < batches.Count; i++)
             for (int j = 0; j < batches[i].Passages.Count; j++)
             {
                 var original = batches[i].Passages[j].Segment;
                 var segment = payload[i]![nameof(OriginalRetrievalBatch.Passages)]![j]![nameof(OriginalPassage.Segment)]!;
-                segment[nameof(TranscriptSegment.Text)] = JsonSerializer.SerializeToNode(PromptText(original, cutoff));
+                segment[nameof(TranscriptSegment.Text)] = JsonSerializer.SerializeToNode(PromptText(original, cutoff), options);
                 if (namedChannels) segment[nameof(TranscriptSegment.Channel)] = original.Channel.ToString();
             }
         return payload;

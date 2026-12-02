@@ -1,5 +1,23 @@
 using SpeechAnalyzer.Core;
 
+if (args is ["source-registry"])
+{
+    await SourceRegistryChecks.Run();
+    return 0;
+}
+
+if (args is ["source-fifo"])
+{
+    await SourceFifoChecks.Run();
+    return 0;
+}
+
+if (args is ["visible-manual"])
+{
+    await VisibleManualChecks.Run();
+    return 0;
+}
+
 if (args.Length != 0 && args is not ["offline-no-audio"])
     throw new ArgumentException("Supported check selector: offline-no-audio.");
 

@@ -17,12 +17,14 @@ public sealed class WhisperTranscriber : IAudioTranscriber, IDisposable
     public IReadOnlyList<TimedHypothesis> LastSegments { get; private set; } = [];
     private readonly bool collectTimestamps, preserveRawTimingText;
     public WhisperTranscriber(string modelPath, string? vadModelPath = null, bool experimentalBeamSearch = false,
-        bool collectTimestamps = false, bool preserveRawTimingText = false)
+        bool collectTimestamps = false, bool preserveRawTimingText = false, bool cudaFlashAttention = false)
     {
         this.collectTimestamps = collectTimestamps;
         this.preserveRawTimingText = preserveRawTimingText;
         if (!File.Exists(modelPath)) throw new FileNotFoundException("Выберите локальную многоязычную модель Whisper.", modelPath);
-        factory = WhisperFactory.FromPath(modelPath);
+        factory = cudaFlashAttention
+            ? WhisperFactory.FromPath(modelPath, new WhisperFactoryOptions { UseGpu = true, UseFlashAttention = true })
+            : WhisperFactory.FromPath(modelPath);
         var builder = factory.CreateBuilder().WithLanguage("ru").WithNoContext()
             .WithThreads(Math.Clamp(Environment.ProcessorCount / 2, 1, 8)).WithNoSpeechThreshold(0.6f);
         // Только явно заданный файловый эксперимент; штатный декодер не меняется.

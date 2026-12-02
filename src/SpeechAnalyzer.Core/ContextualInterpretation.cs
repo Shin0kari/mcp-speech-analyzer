@@ -2,6 +2,13 @@ using System.Text.Json.Serialization;
 
 namespace SpeechAnalyzer.Core;
 
+internal sealed class AnswerLimitationsException(bool unresolved) : InvalidOperationException(unresolved
+    ? "В неполном ответе не указано, каких данных не хватает."
+    : "Модель прислала отдельное ограничение для завершённого ответа. Оговорка должна быть в тексте ответа.")
+{
+    internal string Rule => unresolved ? "required_limitations_missing" : "limitations_requires_unresolved_outcome";
+}
+
 // Альтернативы относятся к тому же интервалу, а не к дополнительным репликам.
 public sealed record RecognitionHypothesis(long WindowStartMs, long WindowEndMs, string Text);
 public sealed record RecognitionEvidence(long WindowStartMs, long WindowEndMs, string Stability,
@@ -121,12 +128,14 @@ public static class InterpretationValidation
         var open = result.OpenQuestionIds ?? [];
         var previous = request.Previous.Questions.ToDictionary(question => question.Id);
         var references = result.QuestionReferences ?? [];
-        bool visible = outcome is ResultOutcome.FullAnswer or ResultOutcome.PartialAnswer or ResultOutcome.Clarification;
+        bool manualIntentOutcome = outcome is ResultOutcome.RequestedRecap or ResultOutcome.InstructionClarification;
+        bool visible = manualIntentOutcome || outcome is ResultOutcome.FullAnswer or ResultOutcome.PartialAnswer or ResultOutcome.Clarification;
         bool unresolved = outcome is ResultOutcome.PartialAnswer or ResultOutcome.Clarification;
         if (request.Kind == OperationKind.Background && visible ||
+            manualIntentOutcome && (request.Kind != OperationKind.Answer || request.ManualStartMs is null ||
+                string.IsNullOrWhiteSpace(request.UserInstruction) || displayed.Count != 0) ||
             (visible ? string.IsNullOrWhiteSpace(result.DisplayText) : result.DisplayText is not null) ||
             (outcome == ResultOutcome.Summary ? string.IsNullOrWhiteSpace(result.Summary) : result.Summary is not null) ||
-            (unresolved ? string.IsNullOrWhiteSpace(result.Limitations) : result.Limitations is not null) ||
             (!visible || outcome == ResultOutcome.Clarification) && displayed.Count != 0 ||
             !unresolved && open.Count != 0 || open.Distinct().Count() != open.Count ||
             displayed.Distinct().Count() != displayed.Count ||
@@ -170,6 +179,12 @@ public static class InterpretationValidation
         foreach (var reference in result.SourceReferences ?? [])
             if (!ValidEvidence(reference.SourceSegmentIds, reference.Evidence, sources))
                 throw new InvalidDataException("Ссылка на факт содержит недопустимую цитату.");
+        if (unresolved ? string.IsNullOrWhiteSpace(result.Limitations) : result.Limitations is not null)
+        {
+            if (request.Kind == OperationKind.Answer && (unresolved || outcome == ResultOutcome.FullAnswer))
+                throw new AnswerLimitationsException(unresolved);
+            throw new InvalidDataException("Поля результата не соответствуют заявленному исходу.");
+        }
     }
 
     private static bool ValidEvidence(IReadOnlyList<Guid> ids, IReadOnlyList<InterpretationQuote>? evidence,

@@ -22,10 +22,24 @@ public sealed partial class MainWindow : Window
     private SessionCoordinator session;
     private WindowsCaptureLifecycle? audioCapture;
     private ProcessAudioTranscriber? transcriber;
-    private readonly bool experimentalCudaStt = Environment.GetCommandLineArgs().Any(a => a is "--experimental-cuda-stt" or "--gpu-stt-v1");
     private AudioTimelineAdapter? audioTimeline;
     private SessionJournal? journal;
     private FileStream? sessionOwner;
+    private NotebookSourceHost? sourceHost;
+    private Guid? latestPreparation;
+    private string? latestSourceName;
+
+    private void RefreshSelectedSources()
+    {
+        SelectedSourcesText.Visibility = sourceHost is null ? Visibility.Collapsed : Visibility.Visible;
+        if (sourceHost is null) return;
+        var names = journal!.ModelOperations.Where(op => op.Request.Kind == OperationKind.SourcePreparation)
+            .Select(op => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(op.Request.Context)
+                .GetProperty("name").GetString() + (op.Phase == ModelOperationPhase.Abandoned ? " · подготовка отменена" : "")).ToArray();
+        SelectedSourcesText.Text = $"Выбранные источники ({names.Length})" +
+            (names.Length == 0 ? "" : "\n" + string.Join("\n", names));
+        AttachmentsText.Text = $"Файлы в текстовом снимке: {context.Files.Count + restoredSnapshotCount}";
+    }
     private string selectionKey = "simulation";
     private bool preparing, reportingFailure, shutdownAttempted;
     private readonly ContextBundle context = new();
@@ -36,6 +50,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer pulse;
     private readonly HashSet<Guid> seenMessages = [];
     private bool initialized, closing, transferring, followChat = true, chatScrollPending;
+    private int restoredSnapshotCount;
     private string preparedContext = "";
     private bool starting, loadingReasoning;
     private readonly BindingCandidateReview bindingReview = new();
@@ -57,6 +72,11 @@ public sealed partial class MainWindow : Window
     private readonly Microsoft.UI.System.ThemeSettings accessibilitySettings;
     private ThemePreference themePreference;
     private readonly string? acceptanceRoot = Environment.GetEnvironmentVariable("SPEECH_ANALYZER_ACCEPTANCE_ROOT");
+    private readonly bool enableCompactPrompt = Environment.GetCommandLineArgs().Contains(CompactPromptProfile.Selector, StringComparer.Ordinal);
+    private readonly bool quotationTrial = Environment.GetCommandLineArgs().Contains(CodexContextSession.DesktopQuotationTrialSelector, StringComparer.Ordinal);
+    internal const string CompactRecapTrialSelector = "--compact-recap-trial";
+    private readonly bool compactRecapTrial = Environment.GetCommandLineArgs().Contains(CompactRecapTrialSelector, StringComparer.Ordinal);
+    private readonly string? quotationTrialCli = Environment.GetEnvironmentVariable("SPEECH_ANALYZER_QUOTATION_TRIAL_CLI");
     private string? AcceptanceSessionsDirectory => acceptanceRoot is null ? null : Path.Combine(acceptanceRoot, "conversations");
     private ConversationStoragePreferences storagePreferences = new();
     private AudioDiagnosticJournal? sessionDiagnostics;
@@ -80,6 +100,21 @@ public sealed partial class MainWindow : Window
         session = new(engine, source, duration: new(clock));
         transcriptQueries = new(() => source.Segments, clock);
         InitializeComponent();
+        if (compactRecapTrial && !quotationTrial)
+            throw new InvalidOperationException("Для теста компактного итога нужен изолированный профиль ответов.");
+        if (quotationTrial)
+        {
+            if (acceptanceRoot is null || !Path.IsPathFullyQualified(acceptanceRoot) || !Directory.Exists(acceptanceRoot) ||
+                string.IsNullOrEmpty(quotationTrialCli) || !Path.IsPathFullyQualified(quotationTrialCli) || !File.Exists(quotationTrialCli) ||
+                Environment.GetCommandLineArgs().Contains("--test-session-recording", StringComparer.Ordinal))
+                throw new InvalidOperationException("Для workflow 14 нужен изолированный запуск с отключённым сохранением аудио.");
+            AppWindow.Title = compactRecapTrial ? "Speech Analyzer — компактный итог" : "Speech Analyzer — workflow 14 (intent v16)";
+            if (compactRecapTrial)
+            {
+                ModeSelector.IsEnabled = false;
+                UserInput.PlaceholderText = $"Вопрос или инструкция. Для явного итога отправьте {ApplicationRetrievalBackend.DesktopRecapCommand}";
+            }
+        }
         RetainTestAudio.IsChecked=Environment.GetCommandLineArgs().Contains("--test-session-recording",StringComparer.Ordinal);
         accessibilitySettings = Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
         Root.DataContext = this;
@@ -127,6 +162,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += Closing;
         _ = ObserveControlReadyAsync();
         initialized = true;
+        if (quotationTrial) CaptureMode.SelectedIndex = 1;
         try
         {
             ModelPathInput.Text = Environment.GetEnvironmentVariable("SPEECH_ANALYZER_STT_MODEL")
@@ -277,7 +313,7 @@ public sealed partial class MainWindow : Window
         var preferences = AudioGlobalPreferences.Load(GlobalAudioPreferencesPath());
         Directory.CreateDirectory(directory);
         AudioSelectionFile.Save(Path.Combine(directory, "audio-sources.json"), new(1, preferences.LastSuccessfulMicrophoneDeviceId, null));
-        await PrepareSessionAsync(directory);
+        await PrepareSessionAsync(directory, createNew: true);
     });
 
     private async Task ObserveControlReadyAsync()
@@ -286,9 +322,13 @@ public sealed partial class MainWindow : Window
         catch (Exception error) { if (!closing) { McpText.Text = "MCP недоступен: " + error.Message; ShowNotice("Не удалось открыть локальный канал управления."); } }
     }
     private void Engine_Changed() { if (!closing) DispatcherQueue.TryEnqueue(Refresh); }
+    private string OperationContext() => codex.UsesCompactPrompt
+        ? string.Join("\n\n", new[] { ContextInput.Text, preparedContext }.Where(part => part.Length > 0))
+        : ContextInput.Text.Trim() + "\n\n" + preparedContext + "\n\n" + SharedChannelContext;
+
     private async Task Configure()
     {
-        string text = ContextInput.Text.Trim() + "\n\n" + preparedContext + "\n\n" + SharedChannelContext;
+        string text = OperationContext();
         var currentJournal = journal;
         try { await session.ConfigureAsync(text, FallbackInput.Text.Trim(), currentJournal is null ? null : () => Task.Run(() =>
             { currentJournal.SaveContext(text, null); if(context.Files.Count>0||context.ProjectRoot is not null)context.SaveManifest(Path.Combine(currentJournal.DirectoryPath,"context-manifest.json")); })); }
@@ -301,11 +341,12 @@ public sealed partial class MainWindow : Window
     }
     private ModelOperationVersions CaptureOperationVersions()
     {
-        string contextSnapshot = ContextInput.Text.Trim() + "\n\n" + preparedContext + "\n\n" + SharedChannelContext;
+        string contextSnapshot = OperationContext();
         string attachments = JsonSerializer.Serialize(context.Files.OrderBy(file => file.Name, StringComparer.OrdinalIgnoreCase)
             .Select(file => new { file.Name, file.Sha256 }));
         string settings = JsonSerializer.Serialize(new { model = CodexModelSettings.Model, reasoningEffort = codex.ReasoningEffort,
-            originalsRetrieval = "application-v1",
+            originalsRetrieval = codex.UsesQuotationTrial ? CodexContextSession.DesktopQuotationTrialSelector :
+                codex.UsesCompactPrompt ? CompactPromptProfile.Selector : "application-v1",
             mode = ModeSelector.SelectedIndex });
         return new(OperationVersionHash.Of(JsonSerializer.Serialize(new { context = contextSnapshot, fallback = FallbackInput.Text.Trim() })),
             OperationVersionHash.Of(attachments), OperationVersionHash.Of(settings), codex.ReasoningEffort);
@@ -435,7 +476,27 @@ public sealed partial class MainWindow : Window
     internal static CodexSessionSettings ResolveAcceptanceCodexSettings(CodexSessionSettings? saved)
         => new(saved?.ThreadId, "low");
 
-    private async Task PrepareSessionAsync(string? restoreDirectory = null)
+    private Task? pendingSessionPreparation;
+
+    private async Task PrepareSessionAsync(string? restoreDirectory = null, bool createNew = false)
+    {
+        if (pendingSessionPreparation is { IsCompleted: false } pending)
+        {
+            if (restoreDirectory is not null)
+                throw new InvalidOperationException("Дождитесь подготовки текущего разговора.");
+            await pending;
+            return;
+        }
+        var preparation = PrepareSessionCoreAsync(restoreDirectory, createNew);
+        pendingSessionPreparation = preparation;
+        try { await preparation; }
+        finally
+        {
+            if (ReferenceEquals(pendingSessionPreparation, preparation)) pendingSessionPreparation = null;
+        }
+    }
+
+    private async Task PrepareSessionCoreAsync(string? restoreDirectory, bool createNew)
     {
         if (transferring || loadingReasoning) throw new InvalidOperationException("Дождитесь завершения операции Codex.");
         if (restoreDirectory is not null && AcceptanceSessionsDirectory is { } isolated &&
@@ -443,9 +504,12 @@ public sealed partial class MainWindow : Window
                 isolated, StringComparison.OrdinalIgnoreCase) ||
              (File.GetAttributes(restoreDirectory) & FileAttributes.ReparsePoint) != 0))
             throw new IOException("Откройте разговор из отдельного каталога этой тестовой сборки.");
+        if (quotationTrial && restoreDirectory is not null && !createNew &&
+            !CompactPromptProfile.SelectForConversation(restoreDirectory, enableForNewConversation: false))
+            throw new InvalidOperationException("В этом разговоре не включён профиль workflow 14.");
         bool real = CaptureMode.SelectedIndex == 1 || restoreDirectory is not null;
         string? vadPath = VadToggle.IsChecked == true ? VadPathInput.Text.Trim() : null;
-        if (real && restoreDirectory is null && RetainTestAudio.IsChecked!=true)
+        if (!compactRecapTrial && real && (restoreDirectory is null || createNew) && RetainTestAudio.IsChecked!=true)
         {
             if (!File.Exists(ModelPathInput.Text)) throw new IOException("Выберите существующую локальную модель Whisper.");
             if (vadPath is not null && !File.Exists(vadPath)) throw new IOException("Выберите существующую локальную модель Silero VAD или выключите экспериментальный VAD.");
@@ -455,11 +519,13 @@ public sealed partial class MainWindow : Window
         if (preparing || session.Phase != SessionPhase.Stopped) throw new InvalidOperationException("Сменить источник можно только после завершённой остановки.");
         if (real && restoreDirectory is null)
         {
-            if(RetainTestAudio.IsChecked!=true || File.Exists(ModelPathInput.Text))PersistSelectedSttModel();
+            if(File.Exists(ModelPathInput.Text))PersistSelectedSttModel();
             key = $"real|{ModelPathInput.Text}|{vadPath}|retain={RetainTestAudio.IsChecked==true}";
         }
         string? existingSessionDirectory = real ? journal?.DirectoryPath : null;
         long previousBoundary = real && journal is not null && restoreDirectory is null ? source.CaptureBoundaryMs : 0;
+        var previousCodex = codex;
+        var previousCodexSettings = new CodexSessionSettings(codex.ThreadId, codex.ReasoningEffort);
         preparing = true;
         try
         {
@@ -468,6 +534,9 @@ public sealed partial class MainWindow : Window
             if (transcriber is not null) await transcriber.DisposeAsync();
             if (sessionDiagnostics is not null) await sessionDiagnostics.DisposeAsync();
             sessionDiagnostics = null;
+            if (real || previousCodex.UsesCompactPrompt) await previousCodex.DisposeAsync();
+            if (sourceHost is not null) await sourceHost.DisposeAsync();
+            sourceHost = null;
             sessionOwner?.Dispose(); sessionOwner = null;
             audioCapture = null; audioTimeline = null; transcriber = null; journal = null; retrievalBackend = null;
             lastAnalysisNotice = null;
@@ -484,15 +553,35 @@ public sealed partial class MainWindow : Window
                 sessionOwner = new(Path.Combine(directory, ".owner"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 journal = new(directory);
                 SessionEventLog.Current = new(directory);
-                SessionEventLog.Current.Write("conversation_open",new{directory,retainedAudioEnabled=RetainTestAudio.IsChecked==true});
+                SessionEventLog.Current.Write("conversation_open",new{directory,createdExplicitly=createNew,retainedAudioEnabled=RetainTestAudio.IsChecked==true});
                 Notice.IsOpen = false;
                 bindingReview.Invalidate(); ChatBindingEvidenceText.Text = "";
                 if (journal.RecoveryNotice is { } recoveryNotice) ShowNotice(recoveryNotice);
-                var codexSettings = restoreDirectory is not null ? journal.LoadCodexSettings() : new CodexSessionSettings(codex.ThreadId, codex.ReasoningEffort);
+                var savedSettings = journal.LoadCodexSettings();
+                var binding = new CodexThreadBinding(directory);
+                bool compactPrompt = CompactPromptProfile.SelectForConversation(directory,
+                    (enableCompactPrompt || quotationTrial) && (createNew || restoreDirectory is null && existingSessionDirectory is null) &&
+                    binding.State is null && savedSettings is null && journal.Transcript.Count == 0 &&
+                    journal.ModelOperations.Count == 0 && !File.Exists(Path.Combine(directory, "capture-duration.json")));
+                var codexSettings = compactPrompt
+                    ? new CodexSessionSettings(binding.State?.ThreadId, savedSettings?.ReasoningEffort ?? previousCodexSettings.ReasoningEffort)
+                    : restoreDirectory is not null ? savedSettings : previousCodexSettings;
                 if (acceptanceRoot is not null)
                     codexSettings = ResolveAcceptanceCodexSettings(codexSettings);
-                await codex.DisposeAsync();
-                codex = new(codexSettings, new CodexThreadBinding(directory));
+                if (quotationTrial && !compactPrompt)
+                    throw new InvalidOperationException("Для workflow 14 создайте новый разговор в тестовой сборке.");
+                CodexArchiveConnection? readerConnection = null;
+                if (quotationTrial)
+                {
+                    var executable = FindMcpServerPath();
+                    if (!File.Exists(executable)) throw new IOException("Не найден MCP-сервер для чтения источников.");
+                    sourceHost = NotebookSourceHost.OpenConversation(directory);
+                    await sourceHost.Ready;
+                    readerConnection = new(executable, sourceHost.PipeName);
+                }
+                codex = quotationTrial
+                    ? CodexContextSession.CreateDesktopQuotationTrial(codexSettings!, binding, quotationTrialCli!, readerConnection)
+                    : new(codexSettings, binding, compactPrompt: compactPrompt);
                 var sttConfiguration = SttApplicationConfiguration.Resolve(AppContext.BaseDirectory, Environment.GetCommandLineArgs(),
                     Environment.GetEnvironmentVariable);
                 transcriber = sttConfiguration.Create(ModelPathInput.Text, vadPath);
@@ -503,8 +592,8 @@ public sealed partial class MainWindow : Window
                 sessionDiagnostics = diagnostics;
                 var buffered = new BufferedTranscriptSource(clock, transcriber, journal.Transcript, restoredAudioBoundary, chunkSeconds: sttConfiguration.CandidateInput ? SttInputLimits.MainSeconds : 8,
                     diagnostics: new SttDiagnostics(diagnostics),
-                    recoveryStore: Environment.GetCommandLineArgs().Contains("--pre-gap-drain", StringComparer.Ordinal) ? journal : null,
-                    quantizationFloorGuard: Environment.GetCommandLineArgs().Contains("--pcm16-floor-guard", StringComparer.Ordinal));
+                    recoveryStore: sttConfiguration.OriginalPcmExpiry ? journal : null,
+                    quantizationFloorGuard: sttConfiguration.CandidateInput || Environment.GetCommandLineArgs().Contains("--pcm16-floor-guard", StringComparer.Ordinal));
                 buffered.Finalized += journal.AppendTranscript;
                 source = buffered; simulation = null;
                 // Снимок ограничен кольцом адаптера и сохраняется также без режима Measure.
@@ -518,12 +607,15 @@ public sealed partial class MainWindow : Window
                 audioCapture = new(audioTimeline, audioSelection!, recording, diagnostics, ownsDiagnostics: false);
                 audioCapture.Failed += ReportAudioFailure;
                 audioCapture.AnalysisFailed += error => DispatcherQueue.TryEnqueue(()=>ShowAnalysisFailure(error));
-                retrievalBackend = ApplicationRetrievalBackend.CreateDesktop(
-                    new CodexRetrievalModelClient(() => codex, CodexDirectory), journal);
+                var ownedCodex = codex;
+                retrievalBackend = quotationTrial ? ApplicationRetrievalBackend.CreateDesktopQuotationTrial(ownedCodex, journal, compactRecapTrial, sourceHost) :
+                    ApplicationRetrievalBackend.CreateDesktop(
+                    new CodexRetrievalModelClient(() => compactPrompt ? ownedCodex : codex,
+                        compactPrompt ? () => directory : CodexDirectory), journal, compactPrompt);
                 engine = new(clock, source, retrievalBackend, journal, CaptureOperationVersions, "GPT-6.1 Terra",
                     sttConfiguration.CandidateInput ? journal.BindRollingContext(() => RollingContextConfiguration.Parse(
                         Environment.GetEnvironmentVariable(RollingContextConfiguration.EnvironmentKey))) : null,
-                    deferRecoveredOperations: true);
+                    deferRecoveredOperations: true, visibleManualAnswers: quotationTrial);
                 if (savedDuration is null && journal.Transcript.Count > 0)
                     savedDuration = new(DurationUncertain: true, TranscriptMayBeIncomplete: true);
                 // Пустой новый разговор тоже появляется в каталоге, без старта записи.
@@ -538,6 +630,7 @@ public sealed partial class MainWindow : Window
                     ReasoningSelector.SelectedIndex = 0;
                     UpdateCodexThread();
                     ContextInput.Text = journal.LoadContext()?.Text ?? "";
+                    restoredSnapshotCount = ContextBundle.CountSavedFiles(ContextInput.Text);
                 }
                 StorageText.Text = recording is not null ? "ТЕСТ: аудио сохраняется в " + Path.Combine(directory,"audio") + ". Отдельные WAV: Вы / Собеседник. Временный PCM STT ограничен по времени."
                     : "Полный текст: "+directory+". Сохранение аудио выключено.";
@@ -548,6 +641,7 @@ public sealed partial class MainWindow : Window
             else
             {
                 SessionEventLog.Current=null;
+                if (previousCodex.UsesCompactPrompt) codex = new(new CodexSessionSettings(null, previousCodexSettings.ReasoningEffort));
                 source = simulation = new(clock);
                 engine = new(clock, source, model, new MemoryConversationStore());
                 session = new(engine, source, duration: new(clock));
@@ -556,9 +650,16 @@ public sealed partial class MainWindow : Window
             selectionKey = key;
             transcriptQueries = new(() => source.Segments, clock);
             visibleTranscriptQuery = null; visibleTranscriptCursor = null;
+            latestPreparation = null;
+            PreparationCancelButtons.Children.Clear();
+            if (journal is not null && sourceHost is not null)
+                foreach (var op in journal.ModelOperations.Where(op => op.Request.Kind == OperationKind.SourcePreparation &&
+                    op.Phase is ModelOperationPhase.Accepted or ModelOperationPhase.Prepared or ModelOperationPhase.ResultReceived))
+                    ShowPreparationCancel(op.OperationId, JsonSerializer.Deserialize<JsonElement>(op.Request.Context).GetProperty("name").GetString()!);
+            RefreshSelectedSources();
             Chat.Clear(); seenMessages.Clear(); transcriptProjection.Synchronize([]);
             session.Changed += Engine_Changed;
-            CaptureBadge.Text = real ? $"РАСШИФРОВКА: ЛОКАЛЬНЫЙ WHISPER · БЛОКИ {(engine.RollingContextSeconds.HasValue ? SttInputLimits.MainSeconds : 8)} С" + (experimentalCudaStt ? " · CUDA: ЭКСПЕРИМЕНТ" : "")
+            CaptureBadge.Text = real ? $"РАСШИФРОВКА: ЛОКАЛЬНЫЙ WHISPER · БЛОКИ {(engine.RollingContextSeconds.HasValue ? SttInputLimits.MainSeconds : 8)} С · CUDA"
                 + (vadPath is null ? "" : " · VAD: ЭКСПЕРИМЕНТ") : "РАСШИФРОВКА: СИМУЛЯЦИЯ";
             ModeNotice.Message = real ? "Выбранные микрофон и дерево процесса захватываются только после Старт. Расшифровка сохраняется локально; анализ выполняет GPT-6.1 Terra через Codex и сохраняется в журнале операций." : "Демонстрационные реплики появляются раз в 6 секунд. Аудио не захватывается; ответы создаёт имитатор.";
             YouLevelLabel.Text = real ? "Вы · уровень микрофона" : "Вы · условный уровень";
@@ -572,6 +673,13 @@ public sealed partial class MainWindow : Window
         {
             await session.DisposeAsync();
             if (source is IAsyncDisposable disposable) await disposable.DisposeAsync();
+            if (real || previousCodex.UsesCompactPrompt)
+            {
+                await codex.DisposeAsync();
+                codex = new(new CodexSessionSettings(null, previousCodexSettings.ReasoningEffort));
+            }
+            if (sourceHost is not null) await sourceHost.DisposeAsync();
+            sourceHost = null;
             sessionOwner?.Dispose(); sessionOwner = null;
             // После ошибки подготовки оставляем управляемую остановленную симуляцию.
             if (transcriber is not null) await transcriber.DisposeAsync();
@@ -580,7 +688,7 @@ public sealed partial class MainWindow : Window
             engine = new(clock, source, model, new MemoryConversationStore());
             session = new(engine, source, duration: new(clock)); selectionKey = "simulation";
             session.Changed += Engine_Changed;
-            CaptureMode.SelectedIndex = 0;
+            CaptureMode.SelectedIndex = quotationTrial ? 1 : 0;
             CaptureBadge.Text = "РАСШИФРОВКА: СИМУЛЯЦИЯ";
             ConnectionText.Text = "Анализ: имитатор · хранение: в памяти";
             throw;
@@ -758,6 +866,10 @@ public sealed partial class MainWindow : Window
         {
             if (CaptureMode.SelectedIndex == 1)
             {
+                if (compactRecapTrial && !File.Exists(ModelPathInput.Text))
+                    throw new IOException("Для записи выберите существующую локальную модель Whisper.");
+                if (compactRecapTrial && VadToggle.IsChecked == true && !File.Exists(VadPathInput.Text.Trim()))
+                    throw new IOException("Выберите локальную модель VAD или выключите VAD.");
                 RefreshSources(true);
                 _ = (audioSelection ?? throw new IOException("Каталог источников недоступен.")).RequireTarget();
             }
@@ -765,6 +877,8 @@ public sealed partial class MainWindow : Window
             // Готовность модели не является условием сохранения аудио.
             codexLifetime.Token.ThrowIfCancellationRequested();
             await session.StartAsync();
+            if (codex.UsesCompactPrompt && journal is { } ownedJournal)
+                _ = ObservePreparationAsync(codex, ownedJournal.DirectoryPath);
             if (simulation is null && audioSelection?.Status() is { MicrophoneAvailability: "available", Selected.MicrophoneDeviceId: { } deviceId })
             {
                 try { AudioGlobalPreferences.Save(GlobalAudioPreferencesPath(), new(1, deviceId)); }
@@ -773,6 +887,25 @@ public sealed partial class MainWindow : Window
         }
         finally { starting = false; if (!closing) Refresh(); }
     }
+    private async Task ObservePreparationAsync(CodexContextSession owner, string directory)
+    {
+        try { await owner.PrepareOnCaptureStart(directory); }
+        catch (OperationCanceledException) when (closing || preparing || !ReferenceEquals(codex, owner)) { }
+        catch (Exception error)
+        {
+            if (!closing && !preparing && ReferenceEquals(codex, owner))
+                ShowAnalysisFailure("Не удалось подготовить рабочий чат: " + error.Message);
+        }
+        finally
+        {
+            if (!closing && !preparing && ReferenceEquals(codex, owner))
+            {
+                UpdateCodexThread();
+                Refresh();
+            }
+        }
+    }
+
     private async Task ResumeCaptureAsync()
     {
         if (session.Phase == SessionPhase.Paused && simulation is null) RefreshSources(true);
@@ -781,13 +914,26 @@ public sealed partial class MainWindow : Window
     private async void Pause_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() => session.Phase == SessionPhase.Paused ? ResumeCaptureAsync() : session.PauseAsync());
     private async void Stop_Click(object sender, RoutedEventArgs e) => await RunUiAsync(session.StopAsync);
     private async void Mode_Changed(object sender, SelectionChangedEventArgs e) { if (initialized) await RunUiAsync(() => session.SetModeAsync(ModeSelector.SelectedIndex == 1 ? AnalysisMode.Automatic : AnalysisMode.Manual)); }
-    private async void Answer_Click(object sender, RoutedEventArgs e)
+    private async void Answer_Click(object sender, RoutedEventArgs e) => await AcceptAnswerAsync(compactRecapTrial ? UserInput.Text : "");
+
+    private async Task AcceptAnswerAsync(string enteredText = "")
     {
+        string instruction = enteredText.Trim();
         FunctionalRunTrace.Write("answer_click");
         SessionEventLog.Current?.Write("answer_click_boundaries",new{requestedMs=source.CaptureBoundaryMs,
             receivedMs=(source as BufferedTranscriptSource)?.ReceivedThroughMs,recording=audioCapture?.RecordingStatus});
         // Граница фиксируется до любого асинхронного сохранения контекста.
-        await RunUiAsync(async () => { await session.AnswerAsync(); });
+        await RunUiAsync(async () =>
+        {
+            if (compactRecapTrial) engine.Configure(OperationContext(), FallbackInput.Text.Trim());
+            if (!await session.AnswerAsync(instruction))
+                ShowNotice(engine.LastAdmissionNotice ?? "Новый запрос не принят во время перехода записи.");
+            else if (instruction.Length > 0)
+            {
+                if (UserInput.Text == enteredText) UserInput.Text = "";
+                await Configure();
+            }
+        });
     }
     private async void Retry_Click(object sender, RoutedEventArgs e) => await RunUiAsync(session.RetryAsync);
     private async void AbandonFailed_Click(object sender, RoutedEventArgs e) => await RunUiAsync(async () =>
@@ -797,7 +943,25 @@ public sealed partial class MainWindow : Window
     });
     private async void Send_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(UserInput.Text)) { ShowNotice("Введите свой вопрос или инструкцию."); return; }
+        string enteredText = UserInput.Text;
+        if (string.IsNullOrWhiteSpace(enteredText)) { ShowNotice("Введите свой вопрос или инструкцию."); return; }
+        if (compactRecapTrial)
+        {
+            if (enteredText.Trim() == ApplicationRetrievalBackend.DesktopRecapCommand && source.CaptureBoundaryMs > 0)
+            {
+                await AcceptAnswerAsync(enteredText);
+                return;
+            }
+            await RunUiAsync(async () =>
+            {
+                await PrepareSessionAsync();
+                if (retrievalBackend is null) throw new InvalidOperationException("Разговор с Terra ещё не готов.");
+                engine.Configure(OperationContext(), FallbackInput.Text.Trim());
+                if (!engine.SendMessage(enteredText.Trim())) ShowNotice("Сообщение не принято. Проверьте очередь и состояние восстановления.");
+                else if (UserInput.Text == enteredText) UserInput.Text = "";
+            });
+            return;
+        }
         await RunUiAsync(async () =>
         {
             await Configure();
@@ -815,6 +979,66 @@ public sealed partial class MainWindow : Window
     }
     private void ShowNotice(string text) { Notice.Message = text; Notice.IsOpen = true; }
 
+    private void ShowPreparationCancel(Guid id, string name)
+    {
+        var button = new Button { Content = $"Отменить · {name}", Tag = id };
+        button.Click += async (_, _) => await RunUiAsync(() => CancelPreparation(id, name));
+        PreparationCancelButtons.Children.Add(button);
+        UpdateContextCancelButton();
+    }
+
+    private Task CancelPreparation(Guid id, string name)
+    {
+        if (engine.CancelPreparation(id))
+        {
+            RefreshSelectedSources();
+            ContextStatusText.Text = $"Подготовка отменена: {name}";
+            if (latestPreparation == id) latestPreparation = null;
+        }
+        return Task.CompletedTask;
+    }
+
+    private void UpdateContextCancelButton()
+    {
+        var target = PreparationCancelButtons.Children.OfType<Button>().LastOrDefault();
+        ContextCancelButton.IsEnabled = target is not null;
+        ContextCancelButton.Content = target?.Content ?? "Отменить";
+        ContextCancelButton.Tag = target?.Tag;
+    }
+
+    private async void ContextCancel_Click(object sender, RoutedEventArgs e)
+    {
+        if (ContextCancelButton.Tag is Guid id && journal?.FindModelOperation(id) is { } op)
+            await RunUiAsync(() => CancelPreparation(id, JsonSerializer.Deserialize<JsonElement>(op.Request.Context).GetProperty("name").GetString()!));
+    }
+    private void AdmitSelection(string path, bool project)
+    {
+        var host = sourceHost ?? throw new InvalidOperationException("Сначала откройте разговор.");
+        string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+        var operation = engine.PrepareSelectedSource(host, path, project);
+        if (operation is null)
+            throw new InvalidOperationException($"Подготовка «{name}» не принята в очередь.");
+        ShowPreparationCancel(operation.Value, name);
+        latestPreparation = operation;
+        latestSourceName = name;
+        RefreshSelectedSources();
+        ContextStatusText.Text = $"Принято в очередь подготовки: {name}";
+    }
+
+    private async void RecordingAttachment_Click(object sender, RoutedEventArgs e) => await RunUiAsync(async () =>
+    {
+        if (session.Phase != SessionPhase.Capturing || sourceHost is null) return;
+        var owner = sourceHost;
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add("*");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        var selected = await picker.PickSingleFileAsync();
+        if (selected is null) return;
+        if (session.Phase != SessionPhase.Capturing || owner != sourceHost)
+            throw new InvalidOperationException("Запись изменилась во время выбора. Файл не добавлен.");
+        AdmitSelection(selected.Path, false);
+    });
+
     private async void AttachFiles_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -822,6 +1046,13 @@ public sealed partial class MainWindow : Window
             var picker = new FileOpenPicker(); picker.FileTypeFilter.Add("*");
             WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
             var selected = await picker.PickMultipleFilesAsync();
+            if (quotationTrial)
+            {
+                if (selected.Count == 0) return;
+                await PrepareSessionAsync();
+                foreach (var file in selected) AdmitSelection(file.Path, false);
+                return;
+            }
             foreach (var file in selected) await context.AddFileAsync(file.Path);
             RefreshContext();
         }
@@ -835,6 +1066,12 @@ public sealed partial class MainWindow : Window
             WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
             var selected = await picker.PickSingleFolderAsync();
             if (selected is null) return;
+            if (quotationTrial)
+            {
+                await PrepareSessionAsync();
+                AdmitSelection(selected.Path, true);
+                return;
+            }
             ContextStatusText.Text = "Чтение файлов проекта…";
             var result = await Task.Run(() => context.AddProjectAsync(selected.Path));
             RefreshContext();
@@ -847,10 +1084,32 @@ public sealed partial class MainWindow : Window
     {
         if (transferring || starting || loadingReasoning || session.Snapshot().IsBusy || session.Snapshot().PendingOperations > 0)
         { ShowNotice("Дождитесь завершения операций Codex перед очисткой контекста."); return; }
+        var owner = session;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot, Title = "Очистить контекст?",
+            Content = codex.UsesCompactPrompt
+                ? "Будут очищены текст инструкций и вложения текстового снимка. Выбранные источники останутся в разговоре."
+                : "Будут очищены текст инструкций и локальные вложения. Следующая передача начнёт новый рабочий чат.",
+            PrimaryButtonText = "Очистить", CloseButtonText = "Оставить", DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || owner != session) return;
+        if (transferring || starting || loadingReasoning || session.Snapshot().IsBusy || session.Snapshot().PendingOperations > 0)
+        { ShowNotice("Состояние изменилось. Дождитесь завершения операций и повторите очистку."); return; }
+        if (codex.UsesCompactPrompt)
+        {
+            restoredSnapshotCount = 0; context.Clear(); ContextInput.Text = ""; RefreshContext();
+            await RunUiAsync(async () =>
+            {
+                await Configure();
+                ContextStatusText.Text = "Локальный контекст очищен. Следующая операция получит обновлённый контекст.";
+            });
+            return;
+        }
         CodexThreadBinding? binding = journal is null ? null : new(journal.DirectoryPath);
         try { binding?.Reset(); }
         catch (Exception error) { ShowNotice(error.Message); return; }
-        context.Clear(); ContextInput.Text = ""; RefreshContext();
+        restoredSnapshotCount = 0; context.Clear(); ContextInput.Text = ""; RefreshContext();
         string? effort = codex.ReasoningEffort;
         await codex.DisposeAsync(); codex = new(new CodexSessionSettings(null, effort), binding);
         SaveCodexSettings(); UpdateCodexThread();
@@ -867,11 +1126,30 @@ public sealed partial class MainWindow : Window
         if (journal is null) throw new InvalidOperationException("Выберите сохранённую реальную сессию.");
         foreach (var operation in journal.ModelOperations.Where(item => item.Phase is ModelOperationPhase.ReconciliationRequired
             or ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.RemoteAccepted))
-            if (retrievalBackend is not null && journal.ReadRetrieval(operation.OperationId) is not null)
-                await engine.ReconcileIntermediateAsync(operation.OperationId, (item, token) => retrievalBackend.ReconcileStepAsync(item.OperationId, token));
-            else
-                await engine.ReconcileAsync(operation.OperationId, async (item, token) => CodexModelBackend.ParseResult(item.Request,
-                    await codex.ReadOperationResultAsync(item.OperationId, item.RemoteOperationId, CodexDirectory(), token)));
+            await ReconcileOperationAsync(operation.OperationId);
+    });
+    private async void ReconcileAnswer_Click(object sender, RoutedEventArgs e) => await RunUiAsync(async () =>
+    {
+        if (((Button)sender).Tag is Guid id) await ReconcileOperationAsync(id);
+    });
+    private Task ReconcileOperationAsync(Guid id) =>
+        retrievalBackend is not null && journal?.ReadRetrieval(id) is not null
+            ? engine.ReconcileRetrievalAsync(id, retrievalBackend)
+            : engine.ReconcileAsync(id, async (item, token) => CodexModelBackend.ParseResult(item.Request,
+                await codex.ReadOperationResultAsync(item.OperationId, item.RemoteOperationId, CodexDirectory(), token)));
+    private async void LeaveAnswer_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() =>
+    {
+        if (((Button)sender).Tag is Guid id) engine.LeaveAnswerUnanswered(id);
+        return Task.CompletedTask;
+    });
+    private void StopWaitingAnswer_Click(object sender, RoutedEventArgs e)
+    {
+        if (((Button)sender).Tag is Guid id && codex.RequestSkipManualAnswer(id)) Refresh();
+    }
+    private async void RetryUnanswered_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() =>
+    {
+        if (((Button)sender).Tag is Guid id) engine.RetryUnanswered(id);
+        return Task.CompletedTask;
     });
     private void MoreTranscript_Click(object sender, RoutedEventArgs e) => ShowTranscriptPage(visibleTranscriptCursor);
     private void ClearTranscriptSearch_Click(object sender, RoutedEventArgs e)
@@ -904,7 +1182,16 @@ public sealed partial class MainWindow : Window
     {
         if (transferring) return;
         if (starting || loadingReasoning) { ShowNotice("Дождитесь завершения подготовки Codex."); return; }
-        string text = ContextInput.Text.Trim() + "\n\n" + preparedContext + "\n\n" + SharedChannelContext;
+        if (codex.UsesCompactPrompt)
+        {
+            await RunUiAsync(async () =>
+            {
+                await Configure();
+                ContextStatusText.Text = "Контекст сохранён. Codex получит его при следующей операции анализа.";
+            });
+            return;
+        }
+        string text = OperationContext();
         if (string.IsNullOrWhiteSpace(text)) { ShowNotice("Сначала задайте контекст или прикрепите файлы."); return; }
         transferring = true; TransferButton.IsEnabled = false;
         Refresh();
@@ -966,6 +1253,8 @@ public sealed partial class MainWindow : Window
             audioSources = audioSelection?.Status(), sourceConnection = simulation is not null ? "simulation" : session.Phase == SessionPhase.Capturing ? "connected" : session.Phase.ToString(),
             audioTimeline = audioTimeline?.Snapshot(), audioLevels = new { you = audioCapture?.YouPeak, other = audioCapture?.OtherPeak },
             transcriptionMetrics = (source as BufferedTranscriptSource)?.Metrics,
+            manualAnswerWorkflow = codex.UsesQuotationTrial ? 14 : codex.UsesCompactPrompt ? 10 : journal is not null ? 8 : (int?)null,
+            quotationTrial,
             rollingContextSeconds = engine.RollingContextSeconds,
             sttWorkerMetrics = transcriber?.Metrics,
             receivedThroughMs = source is BufferedTranscriptSource buffer ? buffer.ReceivedThroughMs : state.CaptureBoundaryMs,
@@ -977,9 +1266,18 @@ public sealed partial class MainWindow : Window
             eventLog = SessionEventLog.Current?.FilePath, eventLogError = SessionEventLog.Current?.Error };
     }
 
+    private (Guid? Owner, int Waiting, bool Busy, bool Failed, SessionPhase Phase)? previousLogicalStatus;
     private void Refresh()
     {
         if (closing) return;
+        UpdateCodexThread();
+        foreach (var button in PreparationCancelButtons.Children.OfType<Button>().ToArray())
+            if (journal?.FindModelOperation((Guid)button.Tag)?.Phase is ModelOperationPhase.Completed or ModelOperationPhase.Abandoned or ModelOperationPhase.ValidationRejected)
+                PreparationCancelButtons.Children.Remove(button);
+        UpdateContextCancelButton();
+        if (latestPreparation is Guid pending && journal?.FindModelOperation(pending) is { } operation &&
+            operation.Phase is ModelOperationPhase.Prepared or ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.RemoteAccepted)
+            ContextStatusText.Text = $"Идёт подготовка: {latestSourceName}";
         var snapshot = session.Snapshot();
         if (FunctionalRunTrace.Error is { } metricsError) ShowNotice(metricsError);
         var duration = session.Duration.Snapshot();
@@ -998,16 +1296,43 @@ public sealed partial class MainWindow : Window
         TransferButton.IsEnabled = !starting && !transferring && !loadingReasoning;
         CaptureMode.IsEnabled = MicrophoneSelector.IsEnabled = ProcessSelector.IsEnabled = RefreshSourcesButton.IsEnabled = ModelPathInput.IsEnabled = RestoreSessionButton.IsEnabled = SessionPathInput.IsEnabled = session.Phase == SessionPhase.Stopped && !preparing && !starting && !transferring && !loadingReasoning;
         VadToggle.IsEnabled = VadPathInput.IsEnabled = ModelPathInput.IsEnabled;
-        RetainTestAudio.IsEnabled=ModelPathInput.IsEnabled;
+        RetainTestAudio.IsEnabled = !quotationTrial && ModelPathInput.IsEnabled;
         WindowPolicySelector.IsEnabled = ProcessSelector.IsEnabled;
+        RecordingAttachmentButton.IsEnabled = quotationTrial && sourceHost is not null && session.Phase == SessionPhase.Capturing;
         PauseButton.IsEnabled = session.Phase is SessionPhase.Capturing or SessionPhase.Paused;
         StopButton.IsEnabled = session.Phase is SessionPhase.Capturing or SessionPhase.Paused or SessionPhase.Faulted;
         PauseButton.Content = snapshot.Capture == CaptureStatus.Paused ? "Далее" : "Пауза";
         InjectButton.IsEnabled = simulation is not null && snapshot.Capture == CaptureStatus.Capturing;
         AnswerButton.IsEnabled = snapshot.CaptureBoundaryMs > 0;
+        if (compactRecapTrial) SendButton.IsEnabled = !preparing && !transferring && !loadingReasoning && !codex.BindingRecoveryPending;
         RetryButton.Visibility = snapshot.CanRetry ? Visibility.Visible : Visibility.Collapsed;
+        ReconcileAnswerButton.Tag = LeaveAnswerButton.Tag = snapshot.AnswerReconciliationId;
+        ReconcileAnswerButton.Visibility = snapshot.AnswerReconciliationId.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        LeaveAnswerButton.Visibility = UnrecoverableAnswerText.Visibility = snapshot.UnrecoverableAnswerCutoffMs.HasValue
+            ? Visibility.Visible : Visibility.Collapsed;
+        StopWaitingAnswerButton.Tag = codex.SkippableManualAnswerId;
+        StopWaitingAnswerButton.Visibility = StopWaitingAnswerButton.Tag is Guid ? Visibility.Visible : Visibility.Collapsed;
+        RetryUnansweredButton.Tag = snapshot.RetryableAnswerId;
+        RetryUnansweredButton.Visibility = RetryUnansweredButton.Tag is Guid ? Visibility.Visible : Visibility.Collapsed;
+        var unresolved = snapshot.AnswerReconciliationId is { } answerId ? journal?.FindModelOperation(answerId) : null;
+        UnrecoverableAnswerText.Text = unresolved is not null && snapshot.UnrecoverableAnswerCutoffMs is { } answerCutoff
+            ? $"Запрос {unresolved.OperationId.ToString()[..8]} · граница {Position(answerCutoff)}" +
+                (string.IsNullOrWhiteSpace(unresolved.Request.UserInstruction) ? "" : $"\n{unresolved.Request.UserInstruction}")
+            : "";
         AbandonFailedButton.Visibility = FailedRequestHelp.Visibility = snapshot.CanAbandonFailedRequest ? Visibility.Visible : Visibility.Collapsed;
-        StatusText.Text = (session.Error ?? snapshot.Error) is { } error ? $"Ошибка: {error}" : $"{session.Phase} · {snapshot.Activity} · в очереди: {snapshot.PendingOperations}";
+        var currentError = session.Error ?? snapshot.Error;
+        var logicalStatus = (snapshot.ActiveOperationId, snapshot.WaitingQuestions, snapshot.IsBusy, currentError is not null, session.Phase);
+        if (logicalStatus != previousLogicalStatus)
+        {
+            SessionEventLog.Current?.Write("window_logical_status", new { snapshot.ActiveOperationId,
+                snapshot.WaitingQuestions, snapshot.IsBusy, failed = currentError is not null, session.Phase });
+            previousLogicalStatus = logicalStatus;
+        }
+        StatusText.Text = currentError is not null ? $"Ошибка: {currentError} · {snapshot.Activity}" :
+            snapshot.WaitingQuestions > 0 ? $"{session.Phase} · {snapshot.Activity}" :
+            $"{session.Phase} · {snapshot.Activity} · ожидающих операций: {snapshot.PendingOperations}";
+        if (codex.ManualAnswerProgress is { } progress)
+            StatusText.Text += "\n" + progress;
         if (session.TranscriptionCompletion is { State: not TranscriptStopState.Open } completion)
             StatusText.Text += "\n" + SessionStatusPresentation.Completion(completion.State, session.RecordingStopped);
         if(audioCapture?.RecordingStatus is {} recording)
@@ -1023,8 +1348,16 @@ public sealed partial class MainWindow : Window
         foreach (var message in snapshot.Conversation.Messages)
             if (seenMessages.Add(message.OperationId))
             {
-                Chat.Add(new(message.CreatedAt.ToLocalTime().ToString("HH:mm:ss") + (simulation is null ? " · GPT-6.1 Terra" : " · имитатор"), message.UserInstruction is null
-                    ? message.Text : $"Ваш запрос: {message.UserInstruction}\n\n{message.Text}"));
+                var request = journal?.FindModelOperation(message.OperationId)?.Request;
+                bool preparation = request?.Kind == OperationKind.SourcePreparation;
+                bool folder = preparation && JsonSerializer.Deserialize<JsonElement>(request!.Context).GetProperty("project").GetBoolean();
+                Chat.Add(new(message.CreatedAt.ToLocalTime().ToString("HH:mm:ss") + (preparation ? " · Подготовка источника" : simulation is null ? " · GPT-6.1 Terra" : " · имитатор"), message.UserInstruction is null
+                    ? message.Text : $"Ваш запрос: {message.UserInstruction}\n\n{message.Text}", preparation, folder));
+                if (message.OperationId == latestPreparation)
+                {
+                    ContextStatusText.Text = $"Последний подготовленный источник · результат\n{message.Text}";
+                    latestPreparation = null;
+                }
                 FunctionalRunTrace.Write("answer_added_to_ui_collection", message.OperationId);
                 OnNewMessage();
             }
@@ -1077,6 +1410,7 @@ public sealed partial class MainWindow : Window
         if (sessionDiagnostics is not null) await Release(() => sessionDiagnostics.DisposeAsync().AsTask());
         sessionDiagnostics = null;
         await Release(() => codex.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        if (sourceHost is not null) await Release(() => sourceHost.DisposeAsync().AsTask());
         sessionOwner?.Dispose(); sessionOwner = null;
         sourceCatalog?.Dispose(); sourceCatalog = null;
         shutdownAttempted = true;
@@ -1089,8 +1423,11 @@ public sealed partial class MainWindow : Window
     }
 }
 
-public sealed class ChatRow(string header, string text)
+public sealed class ChatRow(string header, string text, bool preparation = false, bool folder = false)
 {
+    public Microsoft.UI.Xaml.Media.SolidColorBrush PreparationBrush { get; } = new(folder
+        ? Windows.UI.Color.FromArgb(165, 62, 162, 98) : Windows.UI.Color.FromArgb(85, 139, 220, 166));
+    public Visibility PreparationVisibility { get; } = preparation ? Visibility.Visible : Visibility.Collapsed;
     public string Header { get; } = header;
     public string Text { get; } = text;
 }

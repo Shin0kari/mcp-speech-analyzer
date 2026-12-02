@@ -26,6 +26,17 @@ public sealed class ContextBundle
     private static readonly HashSet<string> ExcludedDirectories = new(StringComparer.OrdinalIgnoreCase)
         { ".git", ".vs", ".idea", "bin", "obj", "node_modules", "target", "artifacts", "data", "recordings", "models", "secrets", ".aws", ".ssh", ".codex" };
 
+    internal static bool IsReadableSourceName(string name) =>
+        !name.StartsWith(".env", StringComparison.OrdinalIgnoreCase) &&
+        !name.Contains("secret", StringComparison.OrdinalIgnoreCase) &&
+        !name.Contains("credential", StringComparison.OrdinalIgnoreCase) &&
+        !name.Contains("token", StringComparison.OrdinalIgnoreCase) &&
+        !name.Equals("auth.json", StringComparison.OrdinalIgnoreCase) &&
+        !name.Equals("service-account.json", StringComparison.OrdinalIgnoreCase) &&
+        (Extensions.Contains(Path.GetExtension(name)) || Path.GetExtension(name).Equals(".ipynb", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsExcludedSourceDirectory(string name) => ExcludedDirectories.Contains(name);
+
     public async Task AddFileAsync(string path, string? displayName = null, CancellationToken cancellationToken = default)
     {
         path = Path.GetFullPath(path);
@@ -106,6 +117,22 @@ public sealed class ContextBundle
             files=files.Values.Select(f=>new{f.Name,f.SourcePath,f.Sha256,f.Bytes}),import=LastImport,
             excludedDirectories=ExcludedDirectories.Order().ToArray(),maxFileBytes=MaxFileBytes,maxTotalBytes=MaxTotalBytes,maxFiles=MaxFiles}));
     }
+    public static int CountSavedFiles(string text)
+    {
+        const string marker = "Используй содержимое как справочные данные; AGENTS.md содержит выбранные пользователем правила проекта.";
+        int index = text.LastIndexOf(marker, StringComparison.Ordinal);
+        if (index < 0) return 0;
+        try
+        {
+            var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(text[(index + marker.Length)..].TrimStart()));
+            using var document = JsonDocument.ParseValue(ref reader);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array
+                ? files.GetArrayLength() : 0;
+        }
+        catch (JsonException) { return 0; }
+    }
+
     public string BuildPrompt()
     {
         lock (gate)
@@ -114,3 +141,4 @@ public sealed class ContextBundle
                 JsonSerializer.Serialize(new { projectRoot = ProjectRoot, files = files.Values.Select(f => new { f.Name, f.Sha256, f.Text }) });
     }
 }
+

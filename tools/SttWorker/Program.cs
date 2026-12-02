@@ -33,7 +33,7 @@ try
     }
     using var scopedLogger = logger;
     using var transcriber = new WhisperTranscriber(args[0], args.Length >= 2 ? args[1] : null,
-        experimentalBeamSearch: args.Length == 3, collectTimestamps: candidateInput, preserveRawTimingText: candidateInput);
+        experimentalBeamSearch: args.Length == 3, collectTimestamps: candidateInput, preserveRawTimingText: candidateInput, cudaFlashAttention: experimentalCuda && !candidateInput);
     if (experimentalCuda)
     {
         if (RuntimeOptions.LoadedLibrary != RuntimeLibrary.Cuda)

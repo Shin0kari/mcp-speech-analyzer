@@ -19,7 +19,10 @@ public sealed record TokenCounts(long Input, long CachedInput, long Output, long
         CacheWriteInput is null or >= 0;
 }
 
-public sealed record TokenUsageScope(string Directory, Guid OperationId, Guid StepId, OperationKind Kind, bool Retrieval);
+public sealed record TokenUsageScope(string Directory, Guid OperationId, Guid StepId, OperationKind Kind, bool Retrieval)
+{
+    internal string? CompletionRoute { get; set; }
+}
 public sealed record TurnUsageReceipt(int Version, Guid OperationId, Guid StepId, OperationKind Kind, bool Retrieval,
     string ThreadId, string TurnId, string? TurnStatus, TokenCounts? Observed, bool Ambiguous,
     TokenCounts? LastResponse, TokenCounts? ThreadTotal, long? ContextWindow)

@@ -6,9 +6,9 @@ namespace SpeechAnalyzer.Core;
 public enum AudioChannel { You, Other }
 public enum CaptureStatus { Stopped, Capturing, Paused }
 public enum AnalysisMode { Manual, Automatic }
-public enum OperationKind { Background, Automatic, Answer }
+public enum OperationKind { Background, Automatic, Answer, SourcePreparation, ConversationSend }
 public enum QuestionStatus { Open, AnsweredByParticipant, Displayed, Obsolete }
-public enum ResultOutcome { Summary, NoChange, FullAnswer, PartialAnswer, Clarification, Unusable }
+public enum ResultOutcome { Summary, NoChange, FullAnswer, PartialAnswer, Clarification, Unusable, RequestedRecap, InstructionClarification }
 public enum SegmentMeaning { Fact, Question, ParticipantAnswer, Commitment, ObsoleteQuestion }
 
 public sealed record TranscriptSegment(Guid Id, AudioChannel Channel, long StartMs, long EndMs,
@@ -42,10 +42,16 @@ public sealed record ProcessingRequest(Guid OperationId, OperationKind Kind, lon
     string FallbackInstruction, string Context)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ManualStartMs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ManualMember[]? ManualMembers { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<ChannelGap>? CaptureGaps { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? RollingContextSeconds { get; init; }
 }
+public sealed record ManualMember(Guid Id, long StartMs, long CutoffMs, string Instruction);
+public sealed record MemberReply(Guid Id, ProcessingResult Result);
 public sealed record AnalysisSourceReference(string ItemId, string Text, IReadOnlyList<Guid> SourceSegmentIds)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -67,6 +73,8 @@ public sealed record ProcessingResult(ConversationState State, string? DisplayTe
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? ResultContractVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MemberReply[]? MemberReplies { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Summary { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Limitations { get; init; }
@@ -77,7 +85,14 @@ public sealed record ProcessingCommit(Guid OperationId, ProcessingResult Result,
 public sealed record EngineSnapshot(CaptureStatus Capture, AnalysisMode Mode, long CaptureBoundaryMs,
     long FinalizedThroughMs, long ProcessedThroughMs, TimeSpan? NextAnalysisIn, bool IsBusy,
     string Activity, string? Error, bool CanRetry, int PendingOperations, StoreSnapshot Conversation,
-    bool CanAbandonFailedRequest = false);
+    bool CanAbandonFailedRequest = false,
+    Guid? AnswerReconciliationId = null,
+    long? UnrecoverableAnswerCutoffMs = null,
+    Guid? RetryableAnswerId = null)
+{
+    public Guid? ActiveOperationId { get; init; }
+    public int WaitingQuestions { get; init; }
+}
 
 public interface IClock
 {

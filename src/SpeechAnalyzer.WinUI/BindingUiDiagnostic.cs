@@ -32,7 +32,8 @@ internal sealed class BindingUiDiagnostic
     {
         // Capture options are independent of diagnostic fixture selection.
         string[] args = arguments.Where(argument => argument is not ("--experimental-cuda-stt" or "--gpu-stt-v1" or
-            "--test-session-recording" or "--pre-gap-drain" or "--pcm16-floor-guard" or SttInputLimits.CandidateFlag)).ToArray();
+            "--test-session-recording" or "--pre-gap-drain" or "--pcm16-floor-guard" or SttInputLimits.CandidateFlag or
+            CodexContextSession.DesktopQuotationTrialSelector or MainWindow.CompactRecapTrialSelector)).ToArray();
         if (args.Length == 0) return null;
         if (args.Length != 2 || args[0] is not ("--binding-ui-fixture" or "--shell-ui-fixture"))
             throw new ArgumentException("Диагностика: --binding-ui-fixture или --shell-ui-fixture <каталог>");

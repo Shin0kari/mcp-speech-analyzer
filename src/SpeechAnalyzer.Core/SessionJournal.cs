@@ -72,7 +72,43 @@ public sealed partial class SessionJournal : IConversationStore, IModelOperation
     }
     public IReadOnlyList<TranscriptSegment> Transcript { get { lock (gate) return transcript.Values.OrderBy(s => s.StartMs).ThenBy(s => s.Channel).ToArray(); } }
     public StoreSnapshot Read() { lock (gate) return new(stored.State, stored.Messages); }
-    public IReadOnlyList<DurableModelOperation> ModelOperations { get { lock (gate) return operations.Values.ToArray(); } }
+    internal Guid? LastCommittedOperationId { get { lock (gate) return stored.Committed.Length == 0 ? null : stored.Committed[^1]; } }
+    internal DurableModelOperation? LastTerminalProposal { get; private set; }
+    // A frozen batch owns its members' lifecycle. Project its durable outcome without
+    // appending independent completion records which could be interrupted between members.
+    public IReadOnlyList<DurableModelOperation> ModelOperations
+    {
+        get
+        {
+            lock (gate)
+            {
+                var view = new Dictionary<Guid, DurableModelOperation>(operations);
+                foreach (var owner in operations.Values)
+                {
+                    if (owner.Request.ManualMembers is not { } members ||
+                        owner.Phase is not (ModelOperationPhase.Completed or ModelOperationPhase.ValidationRejected or ModelOperationPhase.Abandoned))
+                        continue;
+                    foreach (var member in members)
+                    {
+                        if (member.Id == owner.OperationId || !view.TryGetValue(member.Id, out var click)) continue;
+                        view[member.Id] = click with { Phase = owner.Phase, UpdatedAt = owner.UpdatedAt,
+                            Result = owner.Result?.MemberReplies?.FirstOrDefault(reply => reply.Id == member.Id)?.Result };
+                    }
+                }
+                return view.Values.ToArray();
+            }
+        }
+    }
+    public DurableModelOperation? FindModelOperation(Guid id)
+    {
+        lock (gate)
+        {
+            if (!operations.TryGetValue(id, out var operation) || operation.Phase != ModelOperationPhase.Accepted)
+                return operation;
+            return ModelOperations.FirstOrDefault(item => item.OperationId == id);
+        }
+    }
+
     public void PrepareModelOperation(DurableModelOperation operation)
     {
         lock (gate)
@@ -81,19 +117,40 @@ public sealed partial class SessionJournal : IConversationStore, IModelOperation
             {
                 if (previous.Phase != ModelOperationPhase.Accepted || operation.Phase != ModelOperationPhase.Prepared)
                     throw new InvalidOperationException("Нельзя заменить уже подготовленную модельную операцию.");
-                if (previous.Request.BoundaryMs != operation.Request.BoundaryMs || previous.Versions != operation.Versions
-                    || previous.Request.Kind != operation.Request.Kind || previous.Request.RollingContextSeconds != operation.Request.RollingContextSeconds
+                if ((operation.Request.Kind is not (OperationKind.SourcePreparation or OperationKind.ConversationSend) && previous.Request.BoundaryMs != operation.Request.BoundaryMs) || previous.Versions != operation.Versions
+                    || previous.Request.ManualStartMs != operation.Request.ManualStartMs || previous.Request.Kind != operation.Request.Kind || previous.Request.RollingContextSeconds != operation.Request.RollingContextSeconds
                     || previous.Request.FallbackInstruction != operation.Request.FallbackInstruction
                     || previous.Request.UserInstruction != operation.Request.UserInstruction || previous.Request.Context != operation.Request.Context)
                     throw new InvalidOperationException("Принятый снимок запроса нельзя изменить.");
             }
             if (operation.Phase is not (ModelOperationPhase.Accepted or ModelOperationPhase.Prepared) || operation.Request.OperationId != operation.OperationId)
                 throw new InvalidOperationException("Неверная начальная запись модельной операции.");
+            if (operation.RetryOfOperationId is { } retryOf &&
+                (operation.Phase != ModelOperationPhase.Prepared || operation.Request.Kind != OperationKind.Answer ||
+                 !operations.TryGetValue(retryOf, out var original) || original.Phase != ModelOperationPhase.ReconciliationRequired ||
+                 original.Versions != operation.Versions || (original.Request with { OperationId = operation.OperationId }) != operation.Request ||
+                 operations.Values.Any(item => item.RetryOfOperationId == retryOf)))
+                throw new InvalidOperationException("Повтор должен сохранить исходный снимок вопроса.");
             AppendOperation(operation, snapshot: true); operations[operation.OperationId] = operation;
             SessionEventLog.Current?.Write("model_operation_prepared",new{operation.OperationId,operation.Phase,operation.Request.BoundaryMs,
                 segments=operation.Request.Segments.Select(s=>new{s.Id,s.Channel,s.StartMs,s.EndMs}),operation.Request.Kind});
         }
     }
+    public bool CancelSourcePreparation(Guid id)
+    {
+        lock (gate)
+        {
+            if (!operations.TryGetValue(id, out var op) || op.Request.Kind != OperationKind.SourcePreparation ||
+                stored.Committed.Contains(id) || op.Phase is not (ModelOperationPhase.Accepted or ModelOperationPhase.Prepared
+                    or ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.RemoteAccepted or ModelOperationPhase.ResultReceived))
+                return false;
+            var cancelled = op with { Phase = ModelOperationPhase.Abandoned, UpdatedAt = DateTimeOffset.UtcNow };
+            AppendOperation(cancelled);
+            operations[id] = cancelled;
+            return true;
+        }
+    }
+
     public void AdvanceModelOperation(Guid operationId, ModelOperationPhase phase, string? remoteOperationId = null, ProcessingResult? result = null)
     {
         lock (gate)
@@ -105,7 +162,7 @@ public sealed partial class SessionJournal : IConversationStore, IModelOperation
                 if (phase == previous.Phase) return;
                 throw new InvalidOperationException("Отменённый запрос нельзя возобновить.");
             }
-            if (!Allowed(previous.Phase, phase)) throw new InvalidOperationException($"Недопустимый переход операции: {previous.Phase} → {phase}.");
+            if (!Allowed(previous, phase)) throw new InvalidOperationException($"Недопустимый переход операции: {previous.Phase} → {phase}.");
             var next = previous with
             {
                 Phase = phase,
@@ -129,8 +186,14 @@ public sealed partial class SessionJournal : IConversationStore, IModelOperation
         byte[] bytes = Encoding.UTF8.GetBytes(line + "\n");
         using var stream = new FileStream(operationPath, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough);
         stream.Write(bytes); stream.Flush(true);
+        RememberTerminalProposal(operation);
         operationHashes[operation.OperationId] = hash;
         operationEntryHashes[operation.OperationId] = OperationVersionHash.Of(line);
+    }
+    private void RememberTerminalProposal(DurableModelOperation operation)
+    {
+        if (operation.Phase is ModelOperationPhase.Completed or ModelOperationPhase.ValidationRejected)
+            LastTerminalProposal = operation;
     }
     public void RecordSourceRead(Guid operationId, IReadOnlyList<Guid> segmentIds)
     {
@@ -147,7 +210,12 @@ public sealed partial class SessionJournal : IConversationStore, IModelOperation
             AppendOperation(next); operations[operationId] = next;
         }
     }
-    private static bool Allowed(ModelOperationPhase from, ModelOperationPhase to) => from switch
+    private static bool Allowed(DurableModelOperation operation, ModelOperationPhase to) =>
+        operation.Request.Kind == OperationKind.SourcePreparation && to == ModelOperationPhase.Abandoned &&
+        operation.Phase is ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.RemoteAccepted or ModelOperationPhase.ResultReceived ||
+        operation.Request.Kind == OperationKind.Answer && to == ModelOperationPhase.Abandoned &&
+        operation.Phase is ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.RemoteAccepted or ModelOperationPhase.ReconciliationRequired ||
+        operation.Phase switch
     {
         ModelOperationPhase.Accepted => to is ModelOperationPhase.Abandoned,
         ModelOperationPhase.Prepared => to is ModelOperationPhase.RequestSentUnknown or ModelOperationPhase.ResultReceived or ModelOperationPhase.Completed or ModelOperationPhase.ReconciliationRequired or ModelOperationPhase.Abandoned or ModelOperationPhase.ValidationRejected,

@@ -117,7 +117,9 @@ public sealed class CodexModelBackend(Func<CodexContextSession> getSession, Func
     }
 
     public static ProcessingResult ParseResult(ProcessingRequest request, string response)
-        => ParseResult(request, response, requireOutcome: false);
+        => request.Kind == OperationKind.ConversationSend ? ApplicationRetrievalBackend.ParseConversationSend(request, response)
+            : request.Kind == OperationKind.SourcePreparation ? ApplicationRetrievalBackend.ParsePreparation(request, response)
+            : ParseResult(request, response, requireOutcome: false);
 
     internal static ProcessingResult ParseResult(ProcessingRequest request, string response, bool requireOutcome)
         => ParseVersionedResult(request, response, requireOutcome ? 2 : 1);
@@ -212,9 +214,10 @@ public sealed class CodexModelBackend(Func<CodexContextSession> getSession, Func
     public static string BuildPrompt(ProcessingRequest request, ModelOperationVersions versions, bool archive = false, bool legacy = false, bool strictLinkage = true)
         => BuildPrompt(request, versions, archive, legacy, strictLinkage, wholeSource: false);
 
-    internal static string BuildPrompt(ProcessingRequest request, ModelOperationVersions versions, bool archive, bool legacy, bool strictLinkage, bool wholeSource, bool fragmentSelection = false)
+    internal static string BuildPrompt(ProcessingRequest request, ModelOperationVersions versions, bool archive, bool legacy, bool strictLinkage, bool wholeSource, bool fragmentSelection = false, bool readable = false)
     {
         foreach (var segment in request.Segments) InterpretationValidation.ValidateRecognition(segment, request.BoundaryMs);
+        var options = readable ? ModelPromptJson.Readable : null;
         var input = new
         {
             operationId = request.OperationId,
@@ -242,7 +245,7 @@ public sealed class CodexModelBackend(Func<CodexContextSession> getSession, Func
         };
         string gapEvidence = request.CaptureGaps is { Count: > 0 } gaps
             ? "Capture gaps (shared 16 kHz sample clock): " + JsonSerializer.Serialize(gaps.Select(g => new
-                { g.Id, channel = g.Channel.ToString(), startSample = g.Start, resumeSample = g.Resume, g.Reason })) + "\n"
+                { g.Id, channel = g.Channel.ToString(), startSample = g.Start, resumeSample = g.Resume, g.Reason }), options) + "\n"
             : "";
         return "Выполни анализ расшифровки Speech Analyzer. Общайся по-русски. Не используй файловые операции, команды, сеть или браузер. Верни только объект JSON требуемой схемы. " +
             (request.CaptureGaps is { Count: > 0 } ? "Пропуски обозначают неопределённость. Не восстанавливай слова как цитату. Если пропуск влияет на вывод, обозначь предположение или уточни факт. " : "") +
@@ -295,6 +298,6 @@ public sealed class CodexModelBackend(Func<CodexContextSession> getSession, Func
                 "fragmentId=0 выбирает весь оригинал. Выбирай минимальные подходящие фрагменты; раздельные места указывай отдельными элементами. " +
                 "Не выбирай весь сегмент, если ясный текст нужно отделить от сомнительного. Не копируй текст в evidence. " +
                 "Если точности фрагментов не хватает, не подтверждай спорную запись и не закрывай вопрос. Уточни по подтверждаемому вопросу или верни Unusable, если надёжный результат невозможен. " : "") +
-            "\n\nДАННЫЕ:\n" + gapEvidence + JsonSerializer.Serialize(input);
+            "\n\nДАННЫЕ:\n" + gapEvidence + JsonSerializer.Serialize(input, options);
     }
 }

@@ -20,10 +20,20 @@ public enum ModelOperationPhase
     ValidationRejected
 }
 
-public sealed record ModelOperationVersions(string Context, string Attachments, string Settings, string? ReasoningEffort);
+public sealed record ModelOperationVersions(string Context, string Attachments, string Settings, string? ReasoningEffort)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ManualAnswerWorkflow { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int ManualDecisionRevision { get; init; }
+}
 public sealed record DurableModelOperation(Guid OperationId, ProcessingRequest Request, ModelOperationVersions Versions,
     ModelOperationPhase Phase, string? RemoteOperationId, ProcessingResult? Result, DateTimeOffset UpdatedAt,
-    IReadOnlyList<Guid>? RetrievedSourceIds = null);
+    IReadOnlyList<Guid>? RetrievedSourceIds = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? RetryOfOperationId { get; init; }
+}
 
 public interface IModelOperationStore
 {
